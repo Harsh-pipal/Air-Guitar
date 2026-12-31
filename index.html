@@ -1,0 +1,122 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air strings</title>
+<style>
+body{margin:0;background:#140f2e;color:#f3eefe;font:15px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:10px;padding:10px}
+canvas{height:calc(100dvh - 150px);max-width:100%;aspect-ratio:9/16;object-fit:contain;border-radius:18px;background:#0d0922}
+div{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center}
+button,select{font:inherit;color:inherit;background:#2a2154;border:1px solid #5b4b9e;border-radius:99px;padding:8px 14px;cursor:pointer}
+#go{background:#ffb547;color:#140f2e;border:0}
+</style>
+<canvas id="c" width="720" height="1280"></canvas>
+<div>
+<button id="go">Start camera</button>
+<select id="mode" aria-label="Play mode"><option value="guided">Guided: only the lit string sounds</option><option value="next">Easy: any string plays the next note</option><option value="free">Free play</option></select>
+<button id="rec" disabled>Record</button>
+<label>Lead <input id="lead" type="range" min="0" max="80" value="30"> <span id="ms">30 ms</span></label>
+</div>
+<div id="msg" role="status">Use Chrome, good light, and wired headphones or speakers (Bluetooth adds delay).</div>
+<script type="module">
+const $=id=>document.getElementById(id), c=$('c'), g=c.getContext('2d'), v=document.createElement('video');
+v.muted=true; v.playsInline=true;
+const NOTES=[['C4',261.63],['E4',329.63],['G#4',415.3],['A4',440],['B4',493.88],['C5',523.25],['D5',587.33],['D#5',622.25],['E5',659.25]];
+const SONG='E5 D#5 E5 D#5 E5 B4 D5 C5 A4 C4 E4 A4 B4 E4 G#4 B4 C5'.split(' ');
+const strings=NOTES.map(([n,f],i)=>({n,f,x:72+i*72,amp:0,t:0,cool:0}));
+const hue=i=>`hsl(${38+i*34},95%,66%)`;
+let ac,out,dest,lm,step=0,sparks=[],tips=[null,null],rec,lastFrame=-1,ready=false;
+
+// Karplus-Strong, rendered once per note so a pluck costs no synthesis time
+function render(f){
+  const sr=ac.sampleRate,N=Math.round(sr/f),b=ac.createBuffer(1,sr*2,sr),d=b.getChannelData(0),r=new Float32Array(N);
+  let p=0; for(let i=0;i<N;i++){r[i]=Math.random()*2-1; p=r[i]=(r[i]+p)/2}
+  for(let i=0;i<d.length;i++){const k=i%N; d[i]=r[k]*Math.min(1,(d.length-i)/2000); r[k]=(r[k]+r[(k+1)%N])*.4985}
+  return b;
+}
+function pluck(s,speed,y){
+  if(mode.value==='guided'&&s.n!==SONG[step])return;
+  const t=mode.value==='next'?strings.find(q=>q.n===SONG[step]):s;
+  const src=ac.createBufferSource(),gn=ac.createGain();
+  src.buffer=t.b; gn.gain.value=Math.min(1,.45+speed/5000); src.connect(gn).connect(out); src.start();
+  s.amp=26; s.t=performance.now();
+  for(let i=0;i<14;i++)sparks.push({x:s.x,y,vx:(Math.random()-.5)*9,vy:(Math.random()-.5)*9,l:1,h:hue(strings.indexOf(s))});
+  if(mode.value!=='free')step=(step+1)%SONG.length;
+}
+const mode=$('mode'); mode.onchange=()=>step=0;
+$('lead').oninput=e=>$('ms').textContent=e.target.value+' ms';
+
+$('go').onclick=async()=>{
+  $('go').disabled=true; $('msg').textContent='Loading hand tracking…';
+  try{
+    if(navigator.audioSession)navigator.audioSession.type='playback';
+    ac=new AudioContext({latencyHint:'interactive'}); await ac.resume();
+    out=ac.createDynamicsCompressor(); dest=ac.createMediaStreamDestination();
+    const verb=ac.createConvolver(),wet=ac.createGain(),ir=ac.createBuffer(2,ac.sampleRate*1.4,ac.sampleRate);
+    for(let ch=0;ch<2;ch++){const d=ir.getChannelData(ch);for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*(1-i/d.length)**3}
+    verb.buffer=ir; wet.gain.value=.12;
+    out.connect(ac.destination); out.connect(verb).connect(wet).connect(ac.destination);
+    out.connect(dest); wet.connect(dest);
+    strings.forEach(s=>s.b=render(s.f));
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {HandLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+    lm=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},
+      runningMode:'VIDEO',numHands:2});
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},frameRate:{ideal:60}}});
+    await v.play(); ready=true; $('rec').disabled=false;
+    $('msg').textContent='Swipe an index fingertip across the lit string.';
+    v.requestVideoFrameCallback(track);
+  }catch(e){$('go').disabled=false;$('msg').textContent='Could not start: '+e.message+'. Allow camera access and check your connection.'}
+};
+
+// cover-crop the landscape camera into 9:16, mirrored
+function crop(){const s=Math.max(720/v.videoWidth,1280/v.videoHeight);return{w:v.videoWidth*s,h:v.videoHeight*s}}
+function track(now){
+  const r=lm.detectForVideo(v,now),{w,h}=crop(),seen=[false,false];
+  const pts=r.landmarks.map(l=>({x:360+(.5-l[8].x)*w,y:640+(l[8].y-.5)*h})).sort((a,b)=>a.x-b.x);
+  // match each point to the nearest previous fingertip
+  for(const p of pts){
+    let best=-1,bd=1e9;
+    tips.forEach((t,i)=>{if(seen[i])return;const d=t?Math.hypot(t.x-p.x,t.y-p.y):600;if(d<bd){bd=d;best=i}});
+    if(best<0)continue; seen[best]=true;
+    const o=tips[best],dt=o?(now-o.t)/1000:0;
+    const vx=o&&dt?(p.x-o.x)/dt:0,lead=+$('lead').value/1000;
+    const px=p.x+Math.max(-70,Math.min(70,vx*lead)); // predict ahead to hide camera delay
+    if(o&&bd<350)for(const s of strings){
+      if(p.y>430&&p.y<1110&&(o.px-s.x)*(px-s.x)<0&&now-s.cool>110){s.cool=now;pluck(s,Math.abs(vx),p.y)}
+    }
+    tips[best]={x:p.x,y:p.y,px,t:now};
+  }
+  seen.forEach((ok,i)=>{if(!ok)tips[i]=null});
+  v.requestVideoFrameCallback(track);
+}
+
+function draw(now){
+  g.globalCompositeOperation='source-over'; g.fillStyle='#140f2e'; g.fillRect(0,0,720,1280);
+  if(ready){const {w,h}=crop();g.save();g.translate(720,0);g.scale(-1,1);g.drawImage(v,360-w/2,640-h/2,w,h);g.restore();
+    g.fillStyle='rgba(20,15,46,.5)';g.fillRect(0,0,720,1280)}
+  g.globalCompositeOperation='lighter'; g.lineCap='round';
+  strings.forEach((s,i)=>{
+    const lit=mode.value!=='free'&&s.n===SONG[step], age=(now-s.t)/1000;
+    const a=s.amp*Math.exp(-age*3.5)*Math.cos(age*70), col=hue(i);
+    for(const [width,al] of [[22,lit?.3:.08],[lit?7:3,lit?1:.75]]){
+      g.globalAlpha=al;g.strokeStyle=col;g.lineWidth=width;g.beginPath();g.moveTo(s.x,430);g.quadraticCurveTo(s.x+a*2,770,s.x,1110);g.stroke()}
+    g.globalAlpha=lit?1:.6;g.fillStyle=col;g.font=(lit?'bold 32px':'24px')+' system-ui';g.textAlign='center';g.fillText(s.n,s.x,1155);
+  });
+  sparks=sparks.filter(p=>p.l>0);
+  for(const p of sparks){p.x+=p.vx;p.y+=p.vy;p.l-=.035;g.globalAlpha=Math.max(0,p.l);g.fillStyle=p.h;g.beginPath();g.arc(p.x,p.y,5,0,7);g.fill()}
+  g.globalAlpha=1;g.fillStyle='#fff';
+  for(const t of tips)if(t){g.shadowColor='#fff';g.shadowBlur=24;g.beginPath();g.arc(t.x,t.y,11,0,7);g.fill();g.shadowBlur=0}
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+$('rec').onclick=()=>{
+  if(rec?.state==='recording'){rec.stop();return}
+  step=0;
+  const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  const stream=new MediaStream([...c.captureStream(30).getTracks(),...dest.stream.getTracks()]),chunks=[];
+  rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:8e6});
+  rec.ondataavailable=e=>chunks.push(e.data);
+  rec.onstop=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(chunks,{type}));a.download='air-strings.'+(type.includes('mp4')?'mp4':'webm');a.click();$('rec').textContent='Record'};
+  rec.start();$('rec').textContent='Stop and save';
+};
+</script></html>
